@@ -2,21 +2,18 @@ package com.chatroom.server;
 
 import com.chatroom.common.ChatHistoryManager;
 import com.chatroom.common.Message;
+import com.chatroom.common.MessageCodec;
 import com.chatroom.common.MessageType;
+import com.chatroom.common.ProtocolConstant;
 import com.chatroom.common.SensitiveWordFilter;
 
-import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.io.ObjectInputStream;
-import java.io.ObjectOutputStream;
 import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.channels.SelectionKey;
 import java.nio.channels.Selector;
 import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
@@ -26,7 +23,6 @@ import java.util.concurrent.ConcurrentHashMap;
 
 public class ChatServer {
     private static final int DEFAULT_PORT = 9999;
-    private static final int BUFFER_SIZE = 4096;
     private static final long HEARTBEAT_TIMEOUT = 30000;
     private static final long HEARTBEAT_CHECK_INTERVAL = 5000;
     
@@ -36,6 +32,8 @@ public class ChatServer {
     private ServerSocketChannel serverSocketChannel;
     
     private Map<SocketChannel, UserSession> sessions;
+    private Map<SocketChannel, ByteBuffer> readBuffers;
+    private Map<SocketChannel, List<ByteBuffer>> writeBuffers;
     private Map<String, UserSession> usernameToSession;
     
     private MessageHandler messageHandler;
@@ -51,6 +49,8 @@ public class ChatServer {
     public ChatServer(int port) {
         this.port = port;
         this.sessions = new ConcurrentHashMap<>();
+        this.readBuffers = new ConcurrentHashMap<>();
+        this.writeBuffers = new ConcurrentHashMap<>();
         this.usernameToSession = new ConcurrentHashMap<>();
         this.running = false;
     }
@@ -79,6 +79,8 @@ public class ChatServer {
                             handleAccept(key);
                         } else if (key.isReadable()) {
                             handleRead(key);
+                        } else if (key.isWritable()) {
+                            handleWrite(key);
                         }
                     } catch (IOException e) {
                         handleClientDisconnect((SocketChannel) key.channel());
@@ -150,12 +152,22 @@ public class ChatServer {
         UserSession session = new UserSession(clientChannel);
         sessions.put(clientChannel, session);
         
+        ByteBuffer readBuffer = ByteBuffer.allocate(ProtocolConstant.INITIAL_BUFFER_SIZE);
+        readBuffers.put(clientChannel, readBuffer);
+        
+        writeBuffers.put(clientChannel, new ArrayList<>());
+        
         System.out.println("新客户端连接: " + clientChannel.getRemoteAddress());
     }
     
     private void handleRead(SelectionKey key) throws IOException {
         SocketChannel channel = (SocketChannel) key.channel();
-        ByteBuffer buffer = ByteBuffer.allocate(BUFFER_SIZE);
+        ByteBuffer buffer = readBuffers.get(channel);
+        
+        if (buffer == null) {
+            buffer = ByteBuffer.allocate(ProtocolConstant.INITIAL_BUFFER_SIZE);
+            readBuffers.put(channel, buffer);
+        }
         
         int bytesRead = channel.read(buffer);
         if (bytesRead == -1) {
@@ -166,17 +178,66 @@ public class ChatServer {
         
         if (bytesRead > 0) {
             buffer.flip();
-            byte[] data = new byte[buffer.remaining()];
-            buffer.get(data);
             
             try {
-                Message message = deserializeMessage(data);
-                if (message != null) {
+                List<Message> messages = MessageCodec.decode(buffer);
+                for (Message message : messages) {
                     messageHandler.handleMessage(channel, message);
                 }
             } catch (ClassNotFoundException e) {
                 System.err.println("消息反序列化失败: " + e.getMessage());
             }
+            
+            if (buffer.hasRemaining()) {
+                ByteBuffer compacted = ByteBuffer.allocate(buffer.capacity());
+                buffer.compact();
+                buffer.flip();
+                compacted.put(buffer);
+                readBuffers.put(channel, compacted);
+            } else {
+                buffer.clear();
+            }
+        }
+        
+        if (buffer.position() == buffer.capacity()) {
+            if (buffer.capacity() >= ProtocolConstant.MAX_BUFFER_SIZE) {
+                System.err.println("缓冲区已达最大限制，可能存在攻击，断开连接");
+                handleClientDisconnect(channel);
+                key.cancel();
+                return;
+            }
+            
+            int newCapacity = Math.min(buffer.capacity() * 2, ProtocolConstant.MAX_BUFFER_SIZE);
+            ByteBuffer newBuffer = ByteBuffer.allocate(newCapacity);
+            buffer.flip();
+            newBuffer.put(buffer);
+            readBuffers.put(channel, newBuffer);
+        }
+    }
+    
+    private void handleWrite(SelectionKey key) throws IOException {
+        SocketChannel channel = (SocketChannel) key.channel();
+        List<ByteBuffer> buffers = writeBuffers.get(channel);
+        
+        if (buffers == null || buffers.isEmpty()) {
+            key.interestOps(SelectionKey.OP_READ);
+            return;
+        }
+        
+        Iterator<ByteBuffer> iter = buffers.iterator();
+        while (iter.hasNext()) {
+            ByteBuffer buffer = iter.next();
+            while (buffer.hasRemaining()) {
+                int written = channel.write(buffer);
+                if (written == 0) {
+                    return;
+                }
+            }
+            iter.remove();
+        }
+        
+        if (buffers.isEmpty()) {
+            key.interestOps(SelectionKey.OP_READ);
         }
     }
     
@@ -194,6 +255,8 @@ public class ChatServer {
         }
         
         sessions.remove(channel);
+        readBuffers.remove(channel);
+        writeBuffers.remove(channel);
         
         try {
             channel.close();
@@ -208,11 +271,20 @@ public class ChatServer {
         }
         
         try {
-            byte[] data = serializeMessage(message);
-            ByteBuffer buffer = ByteBuffer.wrap(data);
+            ByteBuffer buffer = MessageCodec.encode(message);
             
-            while (buffer.hasRemaining()) {
-                channel.write(buffer);
+            List<ByteBuffer> buffers = writeBuffers.get(channel);
+            if (buffers == null) {
+                buffers = new ArrayList<>();
+                writeBuffers.put(channel, buffers);
+            }
+            
+            buffers.add(buffer);
+            
+            SelectionKey key = channel.keyFor(selector);
+            if (key != null && key.isValid()) {
+                key.interestOps(SelectionKey.OP_READ | SelectionKey.OP_WRITE);
+                selector.wakeup();
             }
         } catch (IOException e) {
             System.err.println("发送消息失败: " + e.getMessage());
@@ -235,20 +307,6 @@ public class ChatServer {
         }
     }
     
-    private byte[] serializeMessage(Message message) throws IOException {
-        ByteArrayOutputStream baos = new ByteArrayOutputStream();
-        ObjectOutputStream oos = new ObjectOutputStream(baos);
-        oos.writeObject(message);
-        oos.flush();
-        return baos.toByteArray();
-    }
-    
-    private Message deserializeMessage(byte[] data) throws IOException, ClassNotFoundException {
-        ByteArrayInputStream bais = new ByteArrayInputStream(data);
-        ObjectInputStream ois = new ObjectInputStream(bais);
-        return (Message) ois.readObject();
-    }
-    
     public void shutdown() {
         running = false;
         
@@ -265,6 +323,8 @@ public class ChatServer {
         }
         
         sessions.clear();
+        readBuffers.clear();
+        writeBuffers.clear();
         usernameToSession.clear();
         
         if (chatHistoryManager != null) {
