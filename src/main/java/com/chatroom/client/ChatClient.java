@@ -1,15 +1,17 @@
 package com.chatroom.client;
 
 import com.chatroom.common.Message;
+import com.chatroom.common.MessageCodec;
 import com.chatroom.common.MessageType;
+import com.chatroom.common.ProtocolConstant;
 
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.io.ObjectOutputStream;
 import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.channels.SocketChannel;
+import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Scanner;
 import java.util.Set;
 import java.util.regex.Matcher;
@@ -18,7 +20,6 @@ import java.util.regex.Pattern;
 public class ChatClient {
     private static final String DEFAULT_HOST = "localhost";
     private static final int DEFAULT_PORT = 9999;
-    private static final int BUFFER_SIZE = 4096;
     private static final long HEARTBEAT_INTERVAL = 10000;
     private static final Pattern MENTION_PATTERN = Pattern.compile("@(\\w+)");
     private static final Pattern PRIVATE_PATTERN = Pattern.compile("^/msg\\s+(\\w+)\\s+(.*)$");
@@ -33,6 +34,8 @@ public class ChatClient {
     private MessageReceiver messageReceiver;
     private AutoReconnectHandler reconnectHandler;
     private Thread heartbeatThread;
+    
+    private Object writeLock = new Object();
     
     public ChatClient() {
         this(DEFAULT_HOST, DEFAULT_PORT);
@@ -163,25 +166,26 @@ public class ChatClient {
             return;
         }
         
-        try {
-            byte[] data = serializeMessage(message);
-            ByteBuffer buffer = ByteBuffer.wrap(data);
-            
-            while (buffer.hasRemaining()) {
-                socketChannel.write(buffer);
+        synchronized (writeLock) {
+            try {
+                ByteBuffer buffer = MessageCodec.encode(message);
+                
+                while (buffer.hasRemaining()) {
+                    int written = socketChannel.write(buffer);
+                    if (written == 0) {
+                        try {
+                            Thread.sleep(10);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        }
+                    }
+                }
+            } catch (IOException e) {
+                System.out.println("发送消息失败: " + e.getMessage());
+                handleDisconnect();
             }
-        } catch (IOException e) {
-            System.out.println("发送消息失败: " + e.getMessage());
-            handleDisconnect();
         }
-    }
-    
-    private byte[] serializeMessage(Message message) throws IOException {
-        ByteArrayOutputStream baos = new ByteArrayOutputStream();
-        ObjectOutputStream oos = new ObjectOutputStream(baos);
-        oos.writeObject(message);
-        oos.flush();
-        return baos.toByteArray();
     }
     
     private void processInput(String input) {

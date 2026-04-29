@@ -1,30 +1,32 @@
 package com.chatroom.client;
 
 import com.chatroom.common.Message;
+import com.chatroom.common.MessageCodec;
 import com.chatroom.common.MessageType;
+import com.chatroom.common.ProtocolConstant;
 
-import java.io.ByteArrayInputStream;
 import java.io.IOException;
-import java.io.ObjectInputStream;
 import java.nio.ByteBuffer;
 import java.nio.channels.SocketChannel;
 import java.text.SimpleDateFormat;
 import java.util.Date;
+import java.util.List;
 import java.util.Set;
 
 public class MessageReceiver implements Runnable {
-    private static final int BUFFER_SIZE = 4096;
     private static final SimpleDateFormat DATE_FORMAT = new SimpleDateFormat("HH:mm:ss");
     
     private ChatClient client;
     private SocketChannel socketChannel;
     private boolean running;
     private Thread receiverThread;
+    private ByteBuffer readBuffer;
     
     public MessageReceiver(ChatClient client, SocketChannel socketChannel) {
         this.client = client;
         this.socketChannel = socketChannel;
         this.running = false;
+        this.readBuffer = ByteBuffer.allocate(ProtocolConstant.INITIAL_BUFFER_SIZE);
     }
     
     public void start() {
@@ -42,12 +44,9 @@ public class MessageReceiver implements Runnable {
     
     @Override
     public void run() {
-        ByteBuffer buffer = ByteBuffer.allocate(BUFFER_SIZE);
-        
         while (running && socketChannel != null && socketChannel.isOpen()) {
             try {
-                buffer.clear();
-                int bytesRead = socketChannel.read(buffer);
+                int bytesRead = socketChannel.read(readBuffer);
                 
                 if (bytesRead == -1) {
                     System.out.println("\n服务器连接已断开");
@@ -56,14 +55,40 @@ public class MessageReceiver implements Runnable {
                 }
                 
                 if (bytesRead > 0) {
-                    buffer.flip();
-                    byte[] data = new byte[buffer.remaining()];
-                    buffer.get(data);
+                    readBuffer.flip();
                     
-                    Message message = deserializeMessage(data);
-                    if (message != null) {
-                        processMessage(message);
+                    try {
+                        List<Message> messages = MessageCodec.decode(readBuffer);
+                        for (Message message : messages) {
+                            processMessage(message);
+                        }
+                    } catch (ClassNotFoundException e) {
+                        System.err.println("消息反序列化失败: " + e.getMessage());
                     }
+                    
+                    if (readBuffer.hasRemaining()) {
+                        ByteBuffer compacted = ByteBuffer.allocate(readBuffer.capacity());
+                        readBuffer.compact();
+                        readBuffer.flip();
+                        compacted.put(readBuffer);
+                        readBuffer = compacted;
+                    } else {
+                        readBuffer.clear();
+                    }
+                }
+                
+                if (readBuffer.position() == readBuffer.capacity()) {
+                    if (readBuffer.capacity() >= ProtocolConstant.MAX_BUFFER_SIZE) {
+                        System.err.println("缓冲区已达最大限制，可能存在攻击，断开连接");
+                        client.handleDisconnect();
+                        break;
+                    }
+                    
+                    int newCapacity = Math.min(readBuffer.capacity() * 2, ProtocolConstant.MAX_BUFFER_SIZE);
+                    ByteBuffer newBuffer = ByteBuffer.allocate(newCapacity);
+                    readBuffer.flip();
+                    newBuffer.put(readBuffer);
+                    readBuffer = newBuffer;
                 }
                 
                 Thread.sleep(50);
@@ -73,19 +98,11 @@ public class MessageReceiver implements Runnable {
                     client.handleDisconnect();
                 }
                 break;
-            } catch (ClassNotFoundException e) {
-                System.err.println("消息反序列化失败: " + e.getMessage());
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 break;
             }
         }
-    }
-    
-    private Message deserializeMessage(byte[] data) throws IOException, ClassNotFoundException {
-        ByteArrayInputStream bais = new ByteArrayInputStream(data);
-        ObjectInputStream ois = new ObjectInputStream(bais);
-        return (Message) ois.readObject();
     }
     
     private void processMessage(Message message) {
@@ -204,5 +221,9 @@ public class MessageReceiver implements Runnable {
     
     public boolean isRunning() {
         return running;
+    }
+    
+    public void resetBuffer() {
+        this.readBuffer = ByteBuffer.allocate(ProtocolConstant.INITIAL_BUFFER_SIZE);
     }
 }
